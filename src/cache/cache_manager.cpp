@@ -5,20 +5,24 @@
 using namespace std;
 
 CacheManager::CacheManager(ICache *policy, storage::BackingStore &store, ExpirationManager &expiry, Clock &clock)
-    : cache_(policy), store_(store), expiry_(expiry), clock_(clock), stats_(){}
+    : cache_(policy), store_(store), expiry_(expiry), clock_(clock), stats_() {}
 
-CacheManager::~CacheManager(){
+CacheManager::~CacheManager()
+{
     delete cache_;
 }
 
-storage::Status CacheManager::get(const string &key, string &out, string *evictedKey){
+storage::Status CacheManager::get(const string &key, string &out, string *evictedKey)
+{
     if (evictedKey)
         evictedKey->clear();
     uint64_t now = clock_.now();
 
     string cachedValue;
-    if (cache_ && cache_->get(key, cachedValue)){
-        if (expiry_.contains(key) && expiry_.expiryOf(key) <= now){
+    if (cache_ && cache_->get(key, cachedValue))
+    {
+        if (expiry_.contains(key) && expiry_.expiryOf(key) <= now)
+        {
             cache_->remove(key);
             expiry_.cancel(key);
             store_.remove(key);
@@ -35,20 +39,29 @@ storage::Status CacheManager::get(const string &key, string &out, string *evicte
     string encoded;
     storage::Status st = store_.get(key, encoded);
 
-    if (st == storage::Status::Ok){
+    if (st == storage::Status::Ok)
+    {
         string decodedValue;
         uint64_t expiryTime = 0;
 
         if (storage::decodeValue(encoded, expiryTime, decodedValue) != storage::Status::Ok)
             return storage::Status::ErrCorrupt;
-        if (storage::isExpired(expiryTime, now)){
+        if (storage::isExpired(expiryTime, now))
+        {
+            // Remove the expired persistent record.
             store_.remove(key);
+
+            // Cancel its scheduled expiration to prevent duplicate processing.
+            expiry_.cancel(key);
+
             ++stats_.expirations;
             ++stats_.misses;
+
             return storage::Status::NotFound;
         }
 
-        if (cache_){
+        if (cache_)
+        {
             string localEvictedKey;
             string *reportedEviction = evictedKey ? evictedKey : &localEvictedKey;
             cache_->put(key, decodedValue, reportedEviction);
@@ -65,7 +78,8 @@ storage::Status CacheManager::get(const string &key, string &out, string *evicte
         return storage::Status::Ok;
     }
 
-    if (st == storage::Status::NotFound){
+    if (st == storage::Status::NotFound)
+    {
         ++stats_.misses;
         return storage::Status::NotFound;
     }
@@ -74,13 +88,15 @@ storage::Status CacheManager::get(const string &key, string &out, string *evicte
 }
 
 storage::Status CacheManager::set(const string &key, const string &value, uint64_t ttl,
-                                  string *evictedKey){
+                                  string *evictedKey)
+{
     if (evictedKey)
         evictedKey->clear();
 
     bool hasExpiry = (ttl > 0);
     uint64_t expiryTime = 0;
-    if (hasExpiry){
+    if (hasExpiry)
+    {
         const uint64_t now = clock_.now();
         if (ttl > numeric_limits<uint64_t>::max() - now)
             return storage::Status::ErrInvalidArg;
@@ -91,7 +107,8 @@ storage::Status CacheManager::set(const string &key, const string &value, uint64
     storage::Status st = store_.put(key, encoded);
     if (st != storage::Status::Ok)
         return st;
-    if (cache_){
+    if (cache_)
+    {
         string localEvictedKey;
         string *reportedEviction = evictedKey ? evictedKey : &localEvictedKey;
         cache_->put(key, value, reportedEviction);
@@ -107,9 +124,11 @@ storage::Status CacheManager::set(const string &key, const string &value, uint64
     return storage::Status::Ok;
 }
 
-storage::Status CacheManager::del(const string &key){
+storage::Status CacheManager::del(const string &key)
+{
     storage::Status st = store_.remove(key);
-    if (st == storage::Status::Ok || st == storage::Status::NotFound){
+    if (st == storage::Status::Ok || st == storage::Status::NotFound)
+    {
         if (cache_)
             cache_->remove(key);
         expiry_.cancel(key);
@@ -117,18 +136,21 @@ storage::Status CacheManager::del(const string &key){
     return st;
 }
 
-size_t CacheManager::sweep(){
+size_t CacheManager::sweep()
+{
     return expiry_.sweep(clock_.now(), this);
 }
 
-void CacheManager::onExpired(const string &key){
+void CacheManager::onExpired(const string &key)
+{
     if (cache_)
         cache_->remove(key);
     store_.remove(key);
     ++stats_.expirations;
 }
 
-void CacheManager::switchPolicy(ICache *newCache){
+void CacheManager::switchPolicy(ICache *newCache)
+{
     if (!newCache || newCache == cache_)
         return;
     delete cache_;

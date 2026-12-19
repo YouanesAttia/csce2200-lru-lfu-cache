@@ -146,29 +146,66 @@ class EngineBehaviour(unittest.TestCase):
         ev, _ = self.s.ev(op="GET", key="k")
         self.assertEqual(ev["result"], "HIT")
 
-    def test_evicted_key_leaves_expiry_heap(self):
+    def test_evicted_key_keeps_expiry_and_persistent_record(self):
         self.s.ev(op="SET", key="a", value="1", ttl=100)
         for k in "bcd":
             self.s.ev(op="SET", key=k, value=k, ttl=100)
         _, st = self.s.ev(op="SNAPSHOT")
-        self.assertNotIn("a", [n["key"] for n in st["heap"]["nodes"]])
-        self.assertEqual(len(st["heap"]["nodes"]), 3)
+        # Eviction removes only the in-memory copy.
+        self.assertNotIn("a", [e["key"] for e in st["entries"]])
+        # All persistent records retain their expiration schedules.
+        self.assertEqual(
+            {n["key"] for n in st["heap"]["nodes"]},
+            set("abcd")
+        )
+        # Retrieve A from persistent storage.
+        ev, st = self.s.ev(op="GET", key="a")
+        self.assertEqual(ev["result"], "MISS_STORE")
+        self.assertEqual(ev["value"], "1")
+        self.assertIn("a", [e["key"] for e in st["entries"]])
+        # Expire all four records.
+        self.s.ev(op="ADVANCE", seconds=100)
+        ev, st = self.s.ev(op="SWEEP")
+        self.assertEqual(ev["count"], 4)
+        self.assertEqual(st["heap"]["nodes"], [])
+        self.assertEqual(st["store"]["records"], 0)
 
-    def test_policy_switch(self):
+    def test_policy_switch_preserves_expiration_schedule(self):
         self.s.ev(op="SET", key="a", value="1", ttl=100)
         self.s.ev(op="GET", key="a")
         ev, st = self.s.ev(op="POLICY", policy="lfu")
         self.assertEqual(st["policy"], "lfu")
-        self.assertEqual(st["entries"], [])              # new empty cache
-        self.assertEqual(st["heap"]["nodes"], [])        # engine clears the heap on switch
+        self.assertEqual(st["entries"], [])
+        # Switching policies must preserve expiration scheduling.
+        self.assertEqual(
+            [n["key"] for n in st["heap"]["nodes"]],
+            ["a"]
+        )
         self.assertIsNotNone(st["lfu"])
-        ev, st = self.s.ev(op="GET", key="a")            # refilled from store, TTL re-armed
+        # Refill the new cache from persistent storage.
+        ev, st = self.s.ev(op="GET", key="a")
         self.assertEqual(ev["result"], "MISS_STORE")
-        self.assertEqual([n["key"] for n in st["heap"]["nodes"]], ["a"])
+        self.assertEqual(
+            [n["key"] for n in st["heap"]["nodes"]],
+            ["a"]
+        )
         self.assertEqual(st["entries"][0]["freq"], 1)
         self.assertEqual(st["perPolicy"]["lru"]["hits"], 1)
         self.assertEqual(st["perPolicy"]["lfu"]["misses"], 1)
-        self.assertEqual(st["stats"]["hits"], 1)         # cumulative engine total = sum of tallies
+        self.assertEqual(st["stats"]["hits"], 1)
+        # Test repeated switching.
+        self.s.ev(op="POLICY", policy="lru")
+        _, st = self.s.ev(op="SNAPSHOT")
+        self.assertEqual(
+            [n["key"] for n in st["heap"]["nodes"]],
+            ["a"]
+        )
+        # The original deadline must still work.
+        self.s.ev(op="ADVANCE", seconds=100)
+        ev, st = self.s.ev(op="SWEEP")
+        self.assertEqual(ev["count"], 1)
+        self.assertEqual(st["heap"]["nodes"], [])
+        self.assertEqual(st["store"]["records"], 0)
 
     def test_lfu_eviction_is_named_and_frequency_based(self):
         self.s.ev(op="POLICY", policy="lfu")
@@ -237,6 +274,24 @@ class EngineBehaviour(unittest.TestCase):
         _, after = self.s.ev(op="SNAPSHOT")
         self.assertEqual(before["stats"], after["stats"])
         self.assertEqual(before["entries"], after["entries"])
+
+    def test_lazy_expiration_cancels_heap_entry_for_evicted_key(self):
+        self.s.ev(op="SET", key="a", value="1", ttl=5)
+        for k in "bcd":
+            self.s.ev(op="SET", key=k, value=k)
+        self.s.ev(op="ADVANCE", seconds=5)
+        ev, st = self.s.ev(op="GET", key="a")
+        self.assertEqual(ev["result"], "NOT_FOUND")
+        self.assertEqual(ev["expiredKeys"], ["a"])
+        self.assertNotIn(
+            "a",
+            [n["key"] for n in st["heap"]["nodes"]]
+        )
+        self.assertEqual(st["stats"]["expirations"], 1)
+        # The same expiration must not be processed again.
+        ev, st = self.s.ev(op="SWEEP")
+        self.assertEqual(ev["count"], 0)
+        self.assertEqual(st["stats"]["expirations"], 1)
 
 
 @unittest.skipUnless(BRIDGE.exists(), "run `make web-bridge` first")

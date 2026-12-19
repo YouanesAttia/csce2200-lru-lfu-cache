@@ -280,6 +280,36 @@ public:
         return location->bucket->frequency;
     }
 
+    typedef void (*BucketEntryVisitor)(
+        std::size_t frequency,
+        const std::string &key,
+        bool firstInBucket,
+        bool lastInBucket,
+        void *context);
+
+    void inspectBuckets(BucketEntryVisitor visitor, void *context) const
+    {
+        if (visitor == nullptr)
+            return;
+
+        for (const FrequencyBucket *bucket = firstBucket_;
+             bucket != nullptr;
+             bucket = bucket->next)
+        {
+            for (DoublyLinkedList::Node *node = bucket->entries.head();
+                 node != nullptr;
+                 node = node->next)
+            {
+                visitor(
+                    bucket->frequency,
+                    node->key,
+                    node == bucket->entries.head(),
+                    node == bucket->entries.tail(),
+                    context);
+            }
+        }
+    }
+
     void clear() override
     {
         index_.clear();
@@ -353,4 +383,3 @@ public:
 };
 
 #endif
-
