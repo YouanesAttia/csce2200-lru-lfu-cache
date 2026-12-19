@@ -22,7 +22,8 @@ enum class Status {
     ErrIo,
     ErrCorrupt,
     ErrTooLarge,
-    ErrInvalidArg
+    ErrInvalidArg,
+    ErrLocked
 };
 
 const char* statusName(Status s);

@@ -7,6 +7,8 @@
 #include <io.h>
 #else
 #include <sys/types.h>
+#include <sys/file.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -62,6 +64,25 @@ bool seekTo(FILE* f, uint64_t pos) {
 #endif
 }
 
+// Exclusive advisory lock so two processes cannot append to one log (two
+// writers silently overwrite each other's records). The lock lasts until the
+// FILE is closed. POSIX only; on Windows it is a no-op. Retries briefly so a
+// just-killed owner has time to release it.
+bool lockFile(FILE* f) {
+#ifdef _WIN32
+    (void)f;
+    return true;
+#else
+    for (int attempt = 0; attempt < 30; ++attempt) {
+        if (flock(fileno(f), LOCK_EX | LOCK_NB) == 0) return true;
+        if (errno != EWOULDBLOCK) return true;  // locking unsupported here: proceed unlocked
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, nullptr);
+    }
+    return false;
+#endif
+}
+
 bool lengthOf(FILE* f, uint64_t& out) {
 #ifdef _WIN32
     if (_fseeki64(f, 0, SEEK_END) != 0) return false;
@@ -106,6 +127,7 @@ const char* statusName(Status s) {
         case Status::ErrCorrupt: return "ErrCorrupt";
         case Status::ErrTooLarge: return "ErrTooLarge";
         case Status::ErrInvalidArg: return "ErrInvalidArg";
+        case Status::ErrLocked: return "ErrLocked";
     }
     return "Unknown";
 }
@@ -218,6 +240,11 @@ Status BackingStore::open(const char* path, bool createIfMissing) {
     if (f == nullptr) {
         if (errno == ENOENT && createIfMissing) f = fopen(path, "w+b");
         if (f == nullptr) return Status::ErrOpenFailed;
+    }
+
+    if (!lockFile(f)) {
+        fclose(f);
+        return Status::ErrLocked;
     }
 
     uint64_t len = 0;
