@@ -39,14 +39,14 @@ Run these commands from the repository root:
 
 ```bash
 make          # compile all test executables
-make test     # compile and run the full test suite
+make test     # compile and run the full C++ test suite, including LFU bucket inspection
+make test-web # build the web bridge and run HTTP/JSON integration tests
 make run      # build and start the CLI application
 make asan     # compile and run tests with AddressSanitizer/UBSan
 make benchmark # compare LRU/LFU under seven workloads and four capacities
 python3 benchmarks/generate_charts.py # generate SVG charts and the experimental report
 make clean    # remove generated binaries
 make web      # browser UI on http://127.0.0.1:8080 (see docs/frontend.md); make web-demo for a manual clock
-make test-web # UI adapter <-> real engine integration tests
 ```
 
 The project uses `g++` and C++11 by default. Override `CXX` or `FLAGS` on the make command line if your environment requires a different compiler or flags.

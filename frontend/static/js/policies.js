@@ -39,7 +39,7 @@ export function mount(root) {
         h('h2', { style: 'margin-top:26px' }, 'Counted by the engine, split by policy'), tally),
       h('section', null,
         h('h2', null, 'How they decide'),
-        h('h3', null, 'LRU — least recently used'), h('p', { class: 'note' }, 'Evicts the entry with the lowest frequency; ties go to the least recently used entry in that frequency bucket. Successful GET operations and updates to existing keys increase frequency. New entries start at frequency 1. Ordered frequency buckets give O(1) cache operations. Protects frequently accessed keys from scans but can retain keys that were popular long ago.'),
+        h('h3', null, 'LRU — least recently used'), h('p', { class: 'note' }, 'Evicts the least recently used entry, regardless of how often it was accessed. Each successful access moves that entry to the most-recently-used position. The least-recently-used entry is evicted when the cache is full. This is simple and responsive to changing access patterns, but repeated scans can displace frequently used keys.'),
         h('h3', null, 'LFU — least frequently used'), h('p', { class: 'note' }, 'Evicts the entry with the fewest accesses; ties go to the least recently used among them. Frequency buckets give O(1) operations. Protects popular keys from scans but is slow to forget keys that were popular long ago.'))),
     h('section', null, h('h2', null, 'Controlled comparison (replay)'),
       h('p', { class: 'lede' }, 'The live counters above depend on whatever you happened to do under each policy, so they are not directly comparable. This replay is: one generated key sequence, two fresh caches, nothing else varying.'),

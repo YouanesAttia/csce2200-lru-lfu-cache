@@ -37,6 +37,7 @@ all:
 	$(CXX) $(FLAGS) -o bin/test_lru_audit tests/test_lru_audit.cpp $(LRU)
 	$(CXX) $(FLAGS) -o bin/test_expiry_audit tests/test_expiry_audit.cpp $(LRU) $(MANAGER) $(STORE)
 	$(CXX) $(FLAGS) -o bin/test_lfu_cache tests/test_lfu_cache.cpp
+	$(CXX) $(FLAGS) -o bin/test_lfu_inspection tests/test_lfu_inspection.cpp
 	$(CXX) $(FLAGS) -o bin/test_backing_store tests/test_backing_store.cpp $(STORE)
 	$(CXX) $(FLAGS) -o bin/test_policy_parity tests/test_policy_parity.cpp $(LRU) $(MANAGER) $(STORE)
 	$(CXX) $(FLAGS) -o bin/test_integration tests/test_integration.cpp $(LRU) $(MANAGER) $(STORE)
@@ -51,6 +52,7 @@ test: all
 	./bin/test_lru_audit
 	./bin/test_expiry_audit
 	./bin/test_lfu_cache
+	./bin/test_lfu_inspection
 	./bin/test_backing_store
 	./bin/test_policy_parity
 	./bin/test_integration
@@ -78,6 +80,7 @@ asan:
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_lru_audit tests/test_lru_audit.cpp $(LRU)
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_expiry_audit tests/test_expiry_audit.cpp $(LRU) $(MANAGER) $(STORE)
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_lfu_cache tests/test_lfu_cache.cpp
+	$(CXX) $(FLAGS) $(ASAN) -o bin/test_lfu_inspection tests/test_lfu_inspection.cpp
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_backing_store tests/test_backing_store.cpp $(STORE)
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_policy_parity tests/test_policy_parity.cpp $(LRU) $(MANAGER) $(STORE)
 	$(CXX) $(FLAGS) $(ASAN) -o bin/test_integration tests/test_integration.cpp $(LRU) $(MANAGER) $(STORE)
@@ -90,6 +93,7 @@ asan:
 	./bin/test_lru_audit
 	./bin/test_expiry_audit
 	./bin/test_lfu_cache
+	./bin/test_lfu_inspection
 	./bin/test_backing_store
 	./bin/test_policy_parity
 	./bin/test_integration

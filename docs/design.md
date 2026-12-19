@@ -128,7 +128,14 @@ The heap's public `validate()` method checks its two structural invariants and i
 
 ## 7. Testing and verification
 
-Run `make test` from the repository root. The suite includes tests for the custom structures, cache policies, backing store, policy parity, and cache-manager integration. `tests/test_min_heap.cpp` covers root, last-element, and interior-element removal; duplicate deadlines; updates; capacity growth; and `ExpirationManager` sweeping/cancellation. It checks `ExpiryHeap::validate()` after each mutation.
+Run both commands from the repository root:
+
+```bash
+make test      # compile and run the complete C++ test suite
+make test-web  # build the web bridge and run browser-adapter/HTTP integration tests
+```
+
+The C++ suite includes custom structures, cache policies, LFU bucket inspection, backing store, policy parity, and cache-manager integration. The web suite verifies the Python adapter against the real C++ bridge, including serialized LFU bucket order and minimum frequency. `tests/test_min_heap.cpp` covers root, last-element, and interior-element removal; duplicate deadlines; updates; capacity growth; and `ExpirationManager` sweeping/cancellation. It checks `ExpiryHeap::validate()` after each mutation.
 
 `make asan` builds and runs the test suite with address and undefined-behavior sanitizers where supported by the local toolchain.
 

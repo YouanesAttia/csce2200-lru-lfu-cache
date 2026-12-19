@@ -218,6 +218,38 @@ class EngineBehaviour(unittest.TestCase):
         self.assertEqual(ev["evictedKeys"], ["c"])       # lowest frequency
         self.assertTrue(st["lfu"]["valid"])
 
+    def test_lfu_bucket_inspection_json_serialization(self):
+        self.s.stop()
+        self.s = Server(capacity=5, policy="lfu")
+        for key in "ABCDE":
+            self.s.ev(op="SET", key=key, value=key)
+
+        # Frequencies: E,D=1; C,B=2; A=3. Within a bucket, order is MRU -> LRU.
+        self.s.ev(op="GET", key="A")
+        self.s.ev(op="GET", key="A")
+        self.s.ev(op="GET", key="B")
+        self.s.ev(op="GET", key="C")
+        code, response = self.s.call("/api/state")
+        state = response["state"]
+
+        self.assertEqual(code, 200)
+        self.assertEqual(state["lfu"]["minFrequency"], 1)
+        self.assertEqual(state["lfu"]["buckets"], [
+            {"frequency": 1, "keys": ["E", "D"]},
+            {"frequency": 2, "keys": ["C", "B"]},
+            {"frequency": 3, "keys": ["A"]},
+        ])
+        self.assertEqual(
+            [(entry["key"], entry["freq"]) for entry in state["entries"]],
+            [("E", 1), ("D", 1), ("C", 2), ("B", 2), ("A", 3)],
+        )
+
+        event, state = self.s.ev(op="SET", key="F", value="F")
+        self.assertEqual(event["evictedKeys"], ["D"])
+        self.assertEqual(state["lfu"]["minFrequency"], 1)
+        self.assertEqual(state["lfu"]["buckets"][0],
+                         {"frequency": 1, "keys": ["F", "E"]})
+
     def test_bad_requests_are_rejected_with_messages(self):
         for body in [dict(op="SET", key="has space", value="v"), dict(op="SET", key='q"uote', value="v"), dict(op="SET", key="", value="v"),
                      dict(op="SET", key="k", value=""), dict(op="SET", key="k", value='a"b'), dict(op="SET", key="k", value="v", ttl="-3"),
