@@ -217,7 +217,7 @@ export function mount(root) {
     else expBox.append(h('table', null,
       h('thead', null, h('tr', null, ['#', 'Key', 'Deadline (engine time)', 'In'].map((x, i) => h('th', { class: i === 0 || i === 2 ? 'num' : '' }, x)))),
       h('tbody', null, sorted.map((nd, i) => h('tr', { class: nd.key === last ? 'touched' : '' }, h('td', { class: 'num muted' }, i + 1), h('td', { class: 'mono' }, nd.key), h('td', { class: 'num' }, nd.expiry), h('td', { class: 'mono' }, fmtUntil(nd.expiry)))))),
-      h('div', { class: 'legend' }, 'Engine time now: ' + nowEst() + (s.clock.mode === 'fake' ? ' (manual clock)' : ' (system clock, seconds since epoch)') + ' · an entry is removed on its next GET or on SWEEP once its deadline ≤ now. Entries evicted from the cache leave this heap; their TTL is still enforced from the store on the next read.'));
+      h('div', { class: 'legend' }, 'Engine time now: ' + nowEst() + (s.clock.mode === 'fake' ? ' (manual clock)' : ' (system clock, seconds since epoch)') + ' · expired entries are removed on GET or SWEEP once their deadline ≤ now. Cache eviction does not remove an entry from this heap: its scheduled expiration remains active and SWEEP can remove its persistent record even when it is no longer cached.'));
   };
 }
 

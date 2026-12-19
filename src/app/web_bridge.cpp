@@ -1,26 +1,22 @@
 /*
     web_bridge: line-oriented JSON front door to the real cache engine.
 
-    This is the integration contract for the browser UI (see docs/frontend.md).
-    It is NOT a second cache implementation: it builds exactly the same pieces
-    as main.cpp (CacheManager + LRUCache/LFUCache + ExpirationManager +
-    BackingStore) and stays alive between requests, so cache state persists.
+    This file is an adapter only. All cache, indexing, eviction, and expiry
+    behavior remains in CacheManager, LRUCache, LFUCache, and ExpirationManager.
 
-    Protocol: one request per stdin line, one JSON object per stdout line.
-      Request grammar = the CLI grammar from cli.h (SET/GET/DEL/POLICY/SWEEP/
-      ADVANCE/STATS), parsed by the same parseLine(), plus:
-        SNAPSHOT                          state only, no operation
-        REPLAY <capacity> <key> <key>...  run one key sequence through fresh
-                                          LRU and LFU caches (identical input)
-      RUN and EXIT-from-browser are refused on purpose.
-    Response: {"event":{...},"state":{...}}  (REPLAY: {"event":{...},"replay":{...},"state":{...}})
+    Protocol: one request per stdin line and one JSON response per stdout line.
+      SNAPSHOT                          return the current state
+      REPLAY <capacity> <key> ...       compare LRU and LFU on the same sequence
+      Other commands                    use the grammar in cli.h
 
-    Everything in "state" is read from the live engine objects. Two things the
-    engine does not expose are derived here and flagged as such:
-      * the NAME of an evicted key (CacheManager only counts evictions): found
-        by diffing ICache::contains() over the keys this session has touched;
-      * per-policy counters: engine counters are cumulative, so each delta is
-        attributed to whichever policy was active when it happened.
+    Data-structure restriction:
+      No STL container (vector, set, map, list, queue, etc.) is used here.
+      StringArray below is a small manually managed dynamic array of strings.
+      std::string is used for text. iostream/sstream are used only for the
+      existing line-oriented input and JSON serialization interface.
+
+    Eviction names come directly from CacheManager's optional string output;
+    they are not inferred by diffing cache state.
 */
 #include "cli.h"
 #include "clock.hpp"
@@ -31,120 +27,207 @@
 
 #include <cstdio>
 #include <iostream>
-#include <set>
 #include <sstream>
-#include <vector>
+#include <string>
+
 using namespace std;
 
-// ---------------------------------------------------------------- JSON out
+// ---------------------------------------------------------------------------
+// StringArray: project-local dynamic array; no STL container is involved.
+// append: amortized O(1); contains: O(n); indexed access: O(1).
+// The array owns its storage and copies strings by value.
+class StringArray
+{
+private:
+    string *items_;
+    size_t size_;
+    size_t capacity_;
+
+    void grow()
+    {
+        size_t nextCapacity = (capacity_ == 0) ? 8 : capacity_ * 2;
+        string *next = new string[nextCapacity];
+        for (size_t i = 0; i < size_; ++i)
+            next[i] = items_[i];
+        delete[] items_;
+        items_ = next;
+        capacity_ = nextCapacity;
+    }
+
+public:
+    StringArray() : items_(0), size_(0), capacity_(0) {}
+
+    ~StringArray() { delete[] items_; }
+
+    StringArray(const StringArray &) = delete;
+    StringArray &operator=(const StringArray &) = delete;
+
+    void append(const string &value)
+    {
+        if (size_ == capacity_)
+            grow();
+        items_[size_++] = value;
+    }
+
+    bool contains(const string &value) const
+    {
+        for (size_t i = 0; i < size_; ++i)
+            if (items_[i] == value)
+                return true;
+        return false;
+    }
+
+    size_t size() const { return size_; }
+    bool empty() const { return size_ == 0; }
+    const string &at(size_t index) const { return items_[index]; }
+};
+
+// ---------------------------------------------------------------------------
+// JSON helpers
 static string jstr(const string &s)
 {
-    string o = "\"";
+    string out = "\"";
     for (size_t i = 0; i < s.size(); ++i)
     {
-        unsigned char c = (unsigned char)s[i];
+        unsigned char c = static_cast<unsigned char>(s[i]);
         if (c == '"')
-            o += "\\\"";
+            out += "\\\"";
         else if (c == '\\')
-            o += "\\\\";
+            out += "\\\\";
         else if (c == '\n')
-            o += "\\n";
+            out += "\\n";
         else if (c == '\r')
-            o += "\\r";
+            out += "\\r";
         else if (c == '\t')
-            o += "\\t";
+            out += "\\t";
         else if (c < 0x20)
         {
-            char b[8];
-            snprintf(b, sizeof b, "\\u%04x", c);
-            o += b;
+            char buffer[8];
+            snprintf(buffer, sizeof buffer, "\\u%04x", c);
+            out += buffer;
         }
         else
-            o += (char)c;
+            out += static_cast<char>(c);
     }
-    return o + "\"";
+    return out + "\"";
 }
-static string jnum(uint64_t v) { return to_string((unsigned long long)v); }
-static string jdbl(double v)
-{
-    char b[32];
-    snprintf(b, sizeof b, "%.6f", v);
-    return b;
-}
-static string jbool(bool b) { return b ? "true" : "false"; }
 
-// ---------------------------------------------------------------- bridge
+static string jnum(uint64_t value)
+{
+    char buffer[32];
+    snprintf(buffer, sizeof buffer, "%llu", static_cast<unsigned long long>(value));
+    return buffer;
+}
+
+static string jdbl(double value)
+{
+    char buffer[32];
+    snprintf(buffer, sizeof buffer, "%.6f", value);
+    return buffer;
+}
+
+static string jbool(bool value) { return value ? "true" : "false"; }
+
+// ---------------------------------------------------------------------------
 struct Tally
 {
     uint64_t hits, misses, evictions, expirations;
     Tally() : hits(0), misses(0), evictions(0), expirations(0) {}
 };
+
 struct LFUBucketJsonContext
 {
-    std::ostringstream *out;
+    ostringstream *out;
     bool firstBucket;
-
-    explicit LFUBucketJsonContext(std::ostringstream *stream)
-        : out(stream), firstBucket(true)
-    {
-    }
+    explicit LFUBucketJsonContext(ostringstream *stream)
+        : out(stream), firstBucket(true) {}
 };
 
-/*
- * Serializes entries supplied by LFUCache::inspectBuckets().
- * The cache controls traversal order; this function only writes JSON.
- */
-static void writeLFUBucketEntry(
-    std::size_t frequency,
-    const std::string &key,
-    bool firstInBucket,
-    bool lastInBucket,
-    void *rawContext)
+struct LFUEntriesJsonContext
 {
-    LFUBucketJsonContext *context =
-        static_cast<LFUBucketJsonContext *>(rawContext);
+    ostringstream *out;
+    const ExpirationManager *expiry;
+    bool first;
+    LFUEntriesJsonContext(ostringstream *stream, const ExpirationManager *manager)
+        : out(stream), expiry(manager), first(true) {}
+};
 
-    std::ostringstream &out = *context->out;
+struct KeySnapshotContext
+{
+    StringArray *keys;
+    explicit KeySnapshotContext(StringArray *target) : keys(target) {}
+};
 
+static void writeLFUBucketEntry(size_t frequency, const string &key,
+                                bool firstInBucket, bool lastInBucket,
+                                void *rawContext)
+{
+    LFUBucketJsonContext *context = static_cast<LFUBucketJsonContext *>(rawContext);
+    ostringstream &out = *context->out;
     if (firstInBucket)
     {
         if (!context->firstBucket)
             out << "},";
-
-        out << "{\"frequency\":" << jnum(frequency)
-            << ",\"keys\":[";
-
+        out << "{\"frequency\":" << jnum(frequency) << ",\"keys\":[";
         context->firstBucket = false;
     }
     else
-    {
         out << ",";
-    }
-
     out << jstr(key);
-
     if (lastInBucket)
         out << "]";
+}
+
+static void writeLFUEntry(size_t frequency, const string &key,
+                          bool firstInBucket, bool lastInBucket,
+                          void *rawContext)
+{
+    (void)firstInBucket;
+    (void)lastInBucket;
+    LFUEntriesJsonContext *context = static_cast<LFUEntriesJsonContext *>(rawContext);
+    ostringstream &out = *context->out;
+    out << (context->first ? "" : ",")
+        << "{\"key\":" << jstr(key)
+        << ",\"value\":null,\"freq\":" << jnum(frequency)
+        << ",\"expiry\":"
+        << (context->expiry->contains(key)
+                ? jnum(context->expiry->expiryOf(key))
+                : string("null"))
+        << "}";
+    context->first = false;
+}
+
+static void collectLFUKey(size_t frequency, const string &key,
+                          bool firstInBucket, bool lastInBucket,
+                          void *rawContext)
+{
+    (void)frequency;
+    (void)firstInBucket;
+    (void)lastInBucket;
+    KeySnapshotContext *context = static_cast<KeySnapshotContext *>(rawContext);
+    context->keys->append(key);
 }
 
 class Bridge
 {
 public:
-    Bridge(const Options &o, storage::BackingStore &store, storage::Status opened, Clock &clock, FakeClock *fake)
-        : opts_(o), store_(store), opened_(opened), clock_(clock), fake_(fake), policyName_(o.policy),
-          manager_(makeCache(o.policy, o.capacity), store, expiry_, clock)
+    Bridge(const Options &options, storage::BackingStore &store,
+           storage::Status opened, Clock &clock, FakeClock *fake)
+        : opts_(options), store_(store), opened_(opened), clock_(clock), fake_(fake),
+          policyName_(options.policy), manager_(makeCache(options.policy, options.capacity),
+                                                store, expiry_, clock)
     {
         last_ = manager_.stats();
     }
 
-    // Returns false when the bridge should stop.
     bool handle(const string &line, string &out)
     {
-        size_t b = line.find_first_not_of(" \t\r\n");
-        if (b == string::npos)
+        size_t begin = line.find_first_not_of(" \t\r\n");
+        if (begin == string::npos)
             return true;
-        string trimmed = line.substr(b);
-        while (!trimmed.empty() && (trimmed[trimmed.size() - 1] == '\r' || trimmed[trimmed.size() - 1] == ' '))
+        string trimmed = line.substr(begin);
+        while (!trimmed.empty() &&
+               (trimmed[trimmed.size() - 1] == '\r' || trimmed[trimmed.size() - 1] == ' '))
             trimmed.erase(trimmed.size() - 1);
 
         if (trimmed == "SNAPSHOT")
@@ -158,15 +241,15 @@ public:
             return true;
         }
 
-        Command c = parseLine(trimmed);
-        if (c.type == CommandType::Empty)
+        Command command = parseLine(trimmed);
+        if (command.type == CommandType::Empty)
             return true;
-        if (c.type == CommandType::Exit)
+        if (command.type == CommandType::Exit)
         {
             out = "{\"event\":{\"op\":\"EXIT\",\"ok\":true,\"result\":\"BYE\"},\"state\":" + state() + "}";
             return false;
         }
-        out = execute(c);
+        out = execute(command);
         return true;
     }
 
@@ -179,57 +262,65 @@ private:
     string policyName_;
     ExpirationManager expiry_;
     CacheManager manager_;
-    set<string> known_; // keys touched this session (superset of cache contents)
-    CacheStats last_;   // counters at the previous operation
-    Tally tally_[2];    // [0]=lru [1]=lfu, deltas attributed to the active policy
+    CacheStats last_;
+    Tally tally_[2]; // [0] LRU, [1] LFU
 
-    static ICache *makeCache(const string &p, size_t cap)
+    static ICache *makeCache(const string &policy, size_t capacity)
     {
-        if (p == "lfu")
-            return new LFUCache(cap);
-        return new LRUCache(cap);
+        if (policy == "lfu")
+            return new LFUCache(capacity);
+        return new LRUCache(capacity);
     }
 
-    set<string> cachedKeys() const
+    // Take a snapshot by traversing the actual active data structure.
+    void cachedKeys(StringArray &keys) const
     {
-        set<string> r;
-        const ICache *p = manager_.policy();
-        for (set<string>::const_iterator it = known_.begin(); it != known_.end(); ++it)
-            if (p && p->contains(*it))
-                r.insert(*it);
-        return r;
+        const ICache *cache = manager_.policy();
+        const LRUCache *lru = dynamic_cast<const LRUCache *>(cache);
+        const LFUCache *lfu = dynamic_cast<const LFUCache *>(cache);
+        if (lru)
+        {
+            for (DoublyLinkedList::Node *node = lru->order().head(); node; node = node->next)
+                keys.append(node->key);
+        }
+        else if (lfu)
+        {
+            KeySnapshotContext context(&keys);
+            lfu->inspectBuckets(collectLFUKey, &context);
+        }
     }
 
-    set<string> scheduledKeys() const
+    void scheduledKeys(StringArray &keys) const
     {
-        set<string> r;
-        const ExpiryHeap &h = expiry_.heap();
-        for (size_t i = 0; i < h.size(); ++i)
-            r.insert(h.at(i).key);
-        return r;
+        const ExpiryHeap &heap = expiry_.heap();
+        for (size_t i = 0; i < heap.size(); ++i)
+            keys.append(heap.at(i).key);
     }
 
-    string execute(const Command &c)
+    string execute(const Command &command)
     {
-        const set<string> before = cachedKeys();
-        const set<string> schedBefore = scheduledKeys();
-        const CacheStats s0 = manager_.stats();
-        string op, result = "OK", err, value, errName;
+        StringArray beforeCache;
+        StringArray beforeScheduled;
+        cachedKeys(beforeCache);
+        scheduledKeys(beforeScheduled);
+
+        const CacheStats beforeStats = manager_.stats();
+        string op, result = "OK", errName, value, evictedKey;
         bool ok = true;
         bool hasValue = false;
         uint64_t sweepCount = 0;
 
-        switch (c.type)
+        switch (command.type)
         {
         case CommandType::Set:
         {
             op = "SET";
-            known_.insert(c.key);
-            storage::Status st = manager_.set(c.key, c.value, c.hasTtl ? c.ttl : 0);
-            if (st != storage::Status::Ok)
+            storage::Status status = manager_.set(command.key, command.value,
+                                                  command.hasTtl ? command.ttl : 0, &evictedKey);
+            if (status != storage::Status::Ok)
             {
                 ok = false;
-                errName = storage::statusName(st);
+                errName = storage::statusName(status);
                 result = "ERROR";
             }
             break;
@@ -237,21 +328,20 @@ private:
         case CommandType::Get:
         {
             op = "GET";
-            known_.insert(c.key);
-            string v;
-            storage::Status st = manager_.get(c.key, v);
-            if (st == storage::Status::Ok)
+            string fetched;
+            storage::Status status = manager_.get(command.key, fetched, &evictedKey);
+            if (status == storage::Status::Ok)
             {
                 hasValue = true;
-                value = v;
-                result = (manager_.stats().hits > s0.hits) ? "HIT" : "MISS_STORE";
+                value = fetched;
+                result = (manager_.stats().hits > beforeStats.hits) ? "HIT" : "MISS_STORE";
             }
-            else if (st == storage::Status::NotFound)
+            else if (status == storage::Status::NotFound)
                 result = "NOT_FOUND";
             else
             {
                 ok = false;
-                errName = storage::statusName(st);
+                errName = storage::statusName(status);
                 result = "ERROR";
             }
             break;
@@ -259,26 +349,25 @@ private:
         case CommandType::Del:
         {
             op = "DEL";
-            storage::Status st = manager_.del(c.key);
-            if (st == storage::Status::Ok)
+            storage::Status status = manager_.del(command.key);
+            if (status == storage::Status::Ok)
                 result = "DELETED";
-            else if (st == storage::Status::NotFound)
+            else if (status == storage::Status::NotFound)
                 result = "NOT_FOUND";
             else
             {
                 ok = false;
-                errName = storage::statusName(st);
+                errName = storage::statusName(status);
                 result = "ERROR";
             }
             break;
         }
         case CommandType::Policy:
             op = "POLICY";
-            manager_.switchPolicy(makeCache(c.policy, opts_.capacity));
-            policyName_ = c.policy;
+            manager_.switchPolicy(makeCache(command.policy, opts_.capacity));
+            policyName_ = command.policy;
             result = "POLICY";
-            known_.clear();
-            value = c.policy;
+            value = command.policy;
             hasValue = true;
             break;
         case CommandType::Sweep:
@@ -296,7 +385,7 @@ private:
             }
             else
             {
-                fake_->advance(c.seconds);
+                fake_->advance(command.seconds);
                 result = "TIME";
             }
             break;
@@ -317,175 +406,180 @@ private:
         case CommandType::Invalid:
             op = "INVALID";
             ok = false;
-            errName = c.errorName;
+            errName = command.errorName;
             result = "ERROR";
             break;
         default:
             break;
         }
 
-        // Attribute counter deltas to the policy that was active during this op.
-        const CacheStats s1 = manager_.stats();
-        Tally &t = tally_[(policyName_ == "lfu") ? 1 : 0];
-        if (c.type == CommandType::Policy)
-        { /* counters unchanged by a switch */
-        }
-        t.hits += s1.hits - s0.hits;
-        t.misses += s1.misses - s0.misses;
-        t.evictions += s1.evictions - s0.evictions;
-        t.expirations += s1.expirations - s0.expirations;
+        const CacheStats afterStats = manager_.stats();
+        Tally &activeTally = tally_[(policyName_ == "lfu") ? 1 : 0];
+        activeTally.hits += afterStats.hits - beforeStats.hits;
+        activeTally.misses += afterStats.misses - beforeStats.misses;
+        activeTally.evictions += afterStats.evictions - beforeStats.evictions;
+        activeTally.expirations += afterStats.expirations - beforeStats.expirations;
 
-        // Name evicted / expired keys by diffing observable engine state.
-        const set<string> after = cachedKeys();
-        vector<string> evicted;
-        if (s1.evictions > s0.evictions && c.type != CommandType::Policy)
-            for (set<string>::const_iterator it = before.begin(); it != before.end(); ++it)
-                if (!after.count(*it) && !(c.type == CommandType::Del && *it == c.key) && !(c.type == CommandType::Get && *it == c.key))
-                    evicted.push_back(*it);
-        vector<string> expired;
-        if (s1.expirations > s0.expirations)
+        StringArray afterCache;
+        StringArray afterScheduled;
+        cachedKeys(afterCache);
+        scheduledKeys(afterScheduled);
+
+        // CacheManager identifies a single eviction directly. Do not infer it.
+        StringArray expiredKeys;
+        if (afterStats.expirations > beforeStats.expirations)
         {
-            const set<string> schedAfter = scheduledKeys();
-            for (set<string>::const_iterator it = before.begin(); it != before.end(); ++it)
-                if (!after.count(*it) && c.type != CommandType::Del)
-                {
-                    bool isEv = false;
-                    for (size_t i = 0; i < evicted.size(); ++i)
-                        if (evicted[i] == *it)
-                            isEv = true;
-                    if (!isEv)
-                        expired.push_back(*it);
-                }
-            for (set<string>::const_iterator it = schedBefore.begin(); it != schedBefore.end(); ++it)
-                if (!schedAfter.count(*it) && !after.count(*it))
-                {
-                    bool dup = false;
-                    for (size_t i = 0; i < expired.size(); ++i)
-                        if (expired[i] == *it)
-                            dup = true;
-                    for (size_t i = 0; i < evicted.size(); ++i)
-                        if (evicted[i] == *it)
-                            dup = true;
-                    if (!dup && !(c.type == CommandType::Set || c.type == CommandType::Del))
-                        expired.push_back(*it);
-                }
-        }
-        // prune keys that are no longer cached (SET/GET re-add them)
-        known_ = after;
+            for (size_t i = 0; i < beforeCache.size(); ++i)
+            {
+                const string &key = beforeCache.at(i);
+                if (!afterCache.contains(key) && key != evictedKey &&
+                    !(command.type == CommandType::Del && key == command.key) &&
+                    !expiredKeys.contains(key))
+                    expiredKeys.append(key);
+            }
 
-        ostringstream e;
-        e << "{\"op\":" << jstr(op) << ",\"ok\":" << jbool(ok) << ",\"result\":" << jstr(result);
-        if (c.type == CommandType::Set || c.type == CommandType::Get || c.type == CommandType::Del)
-            e << ",\"key\":" << jstr(c.key);
-        if (c.type == CommandType::Set)
-            e << ",\"value\":" << jstr(c.value) << ",\"ttl\":" << (c.hasTtl ? jnum(c.ttl) : string("null"));
-        if (c.type == CommandType::Get || c.type == CommandType::Policy)
-            e << ",\"value\":" << (hasValue ? jstr(value) : string("null"));
-        if (c.type == CommandType::Sweep)
-            e << ",\"count\":" << jnum(sweepCount);
-        e << ",\"evictedKeys\":[";
-        for (size_t i = 0; i < evicted.size(); ++i)
-            e << (i ? "," : "") << jstr(evicted[i]);
-        e << "],\"evictionCount\":" << jnum(s1.evictions - s0.evictions);
-        e << ",\"expiredKeys\":[";
-        for (size_t i = 0; i < expired.size(); ++i)
-            e << (i ? "," : "") << jstr(expired[i]);
-        e << "],\"expirationCount\":" << jnum(s1.expirations - s0.expirations);
-        e << ",\"error\":" << (ok ? string("null") : jstr(errName));
-        e << ",\"clock\":" << jnum(clock_.now()) << "}";
-        return "{\"event\":" + e.str() + ",\"state\":" + state() + "}";
+            // The heap may contain a key whose cache entry was already absent.
+            // Include removed schedules only when this command did not explicitly
+            // set/delete that key; avoid duplicating keys found above.
+            if (command.type != CommandType::Set && command.type != CommandType::Del)
+            {
+                for (size_t i = 0; i < beforeScheduled.size(); ++i)
+                {
+                    const string &key = beforeScheduled.at(i);
+                    if (!afterScheduled.contains(key) && !afterCache.contains(key) &&
+                        key != evictedKey && !expiredKeys.contains(key))
+                        expiredKeys.append(key);
+                }
+            }
+        }
+
+        ostringstream event;
+        event << "{\"op\":" << jstr(op) << ",\"ok\":" << jbool(ok)
+              << ",\"result\":" << jstr(result);
+        if (command.type == CommandType::Set || command.type == CommandType::Get || command.type == CommandType::Del)
+            event << ",\"key\":" << jstr(command.key);
+        if (command.type == CommandType::Set)
+            event << ",\"value\":" << jstr(command.value)
+                  << ",\"ttl\":" << (command.hasTtl ? jnum(command.ttl) : string("null"));
+        if (command.type == CommandType::Get || command.type == CommandType::Policy)
+            event << ",\"value\":" << (hasValue ? jstr(value) : string("null"));
+        if (command.type == CommandType::Sweep)
+            event << ",\"count\":" << jnum(sweepCount);
+
+        event << ",\"evictedKeys\":[";
+        if (!evictedKey.empty())
+            event << jstr(evictedKey);
+        event << "],\"evictionCount\":" << jnum(afterStats.evictions - beforeStats.evictions);
+        event << ",\"expiredKeys\":[";
+        for (size_t i = 0; i < expiredKeys.size(); ++i)
+            event << (i ? "," : "") << jstr(expiredKeys.at(i));
+        event << "],\"expirationCount\":" << jnum(afterStats.expirations - beforeStats.expirations)
+              << ",\"error\":" << (ok ? string("null") : jstr(errName))
+              << ",\"clock\":" << jnum(clock_.now()) << "}";
+
+        return "{\"event\":" + event.str() + ",\"state\":" + state() + "}";
     }
 
     string state()
     {
-        const ICache *p = manager_.policy();
-        const CacheStats &s = manager_.stats();
-        const LRUCache *lru = dynamic_cast<const LRUCache *>(p);
-        const LFUCache *lfu = dynamic_cast<const LFUCache *>(p);
-        ostringstream o;
-        o << "{\"policy\":" << jstr(policyName_) << ",\"capacity\":" << jnum(p->capacity()) << ",\"size\":" << jnum(p->size());
-        o << ",\"clock\":{\"mode\":" << jstr(fake_ ? "fake" : "system") << ",\"now\":" << jnum(clock_.now()) << "}";
-        o << ",\"stats\":{\"hits\":" << jnum(s.hits) << ",\"misses\":" << jnum(s.misses) << ",\"hitRate\":" << jdbl(s.hitRate())
-          << ",\"evictions\":" << jnum(s.evictions) << ",\"expirations\":" << jnum(s.expirations)
-          << ",\"storeReads\":" << jnum(store_.diskReads()) << ",\"storeWrites\":" << jnum(store_.diskWrites()) << "}";
-        o << ",\"perPolicy\":{";
+        const ICache *cache = manager_.policy();
+        const CacheStats &stats = manager_.stats();
+        const LRUCache *lru = dynamic_cast<const LRUCache *>(cache);
+        const LFUCache *lfu = dynamic_cast<const LFUCache *>(cache);
+        ostringstream out;
+
+        out << "{\"policy\":" << jstr(policyName_)
+            << ",\"capacity\":" << jnum(cache->capacity())
+            << ",\"size\":" << jnum(cache->size());
+        out << ",\"clock\":{\"mode\":" << jstr(fake_ ? "fake" : "system")
+            << ",\"now\":" << jnum(clock_.now()) << "}";
+        out << ",\"stats\":{\"hits\":" << jnum(stats.hits)
+            << ",\"misses\":" << jnum(stats.misses)
+            << ",\"hitRate\":" << jdbl(stats.hitRate())
+            << ",\"evictions\":" << jnum(stats.evictions)
+            << ",\"expirations\":" << jnum(stats.expirations)
+            << ",\"storeReads\":" << jnum(store_.diskReads())
+            << ",\"storeWrites\":" << jnum(store_.diskWrites()) << "}";
+
+        out << ",\"perPolicy\":{";
         for (int i = 0; i < 2; ++i)
         {
-            const Tally &t = tally_[i];
-            uint64_t tot = t.hits + t.misses;
-            o << (i ? "," : "") << (i ? "\"lfu\"" : "\"lru\"") << ":{\"hits\":" << jnum(t.hits) << ",\"misses\":" << jnum(t.misses)
-              << ",\"hitRate\":" << jdbl(tot ? (double)t.hits / tot : 0.0) << ",\"evictions\":" << jnum(t.evictions) << ",\"expirations\":" << jnum(t.expirations) << "}";
+            const Tally &tally = tally_[i];
+            uint64_t total = tally.hits + tally.misses;
+            out << (i ? "," : "") << (i ? "\"lfu\":" : "\"lru\":")
+                << "{\"hits\":" << jnum(tally.hits)
+                << ",\"misses\":" << jnum(tally.misses)
+                << ",\"hitRate\":" << jdbl(total ? static_cast<double>(tally.hits) / total : 0.0)
+                << ",\"evictions\":" << jnum(tally.evictions)
+                << ",\"expirations\":" << jnum(tally.expirations) << "}";
         }
-        o << "}";
-        o << ",\"store\":{\"path\":" << jstr(opts_.dbPath) << ",\"openStatus\":" << jstr(storage::statusName(opened_))
-          << ",\"records\":" << jnum(store_.count()) << ",\"fileSize\":" << jnum(store_.fileSize()) << ",\"discardedBytes\":" << jnum(store_.discardedBytes()) << "}";
+        out << "}";
+        out << ",\"store\":{\"path\":" << jstr(opts_.dbPath)
+            << ",\"openStatus\":" << jstr(storage::statusName(opened_))
+            << ",\"records\":" << jnum(store_.count())
+            << ",\"fileSize\":" << jnum(store_.fileSize())
+            << ",\"discardedBytes\":" << jnum(store_.discardedBytes()) << "}";
 
-        // entries: real order for LRU (MRU first); real frequencies for LFU
-        o << ",\"entries\":[";
-        bool first = true;
+        // LRU entries are listed MRU-first; LFU entries follow real bucket order.
+        out << ",\"entries\":[";
         if (lru)
         {
             size_t rank = 0;
-            for (DoublyLinkedList::Node *n = lru->order().head(); n; n = n->next, ++rank)
+            for (DoublyLinkedList::Node *node = lru->order().head(); node; node = node->next, ++rank)
             {
-                o << (first ? "" : ",") << "{\"key\":" << jstr(n->key) << ",\"value\":" << jstr(n->data) << ",\"rank\":" << rank
-                  << ",\"expiry\":" << (expiry_.contains(n->key) ? jnum(expiry_.expiryOf(n->key)) : string("null")) << "}";
-                first = false;
+                out << (rank ? "," : "")
+                    << "{\"key\":" << jstr(node->key)
+                    << ",\"value\":" << jstr(node->data)
+                    << ",\"rank\":" << jnum(rank)
+                    << ",\"expiry\":"
+                    << (expiry_.contains(node->key) ? jnum(expiry_.expiryOf(node->key)) : string("null"))
+                    << "}";
             }
         }
-        else
+        else if (lfu)
         {
-            for (set<string>::const_iterator it = known_.begin(); it != known_.end(); ++it)
-            {
-                if (!p->contains(*it))
-                    continue;
-                o << (first ? "" : ",") << "{\"key\":" << jstr(*it) << ",\"value\":null,\"freq\":" << jnum(lfu ? lfu->frequencyOf(*it) : 0)
-                  << ",\"expiry\":" << (expiry_.contains(*it) ? jnum(expiry_.expiryOf(*it)) : string("null")) << "}";
-                first = false;
-            }
+            LFUEntriesJsonContext context(&out, &expiry_);
+            lfu->inspectBuckets(writeLFUEntry, &context);
         }
-        o << "]";
-        o << ",\"lru\":" << (lru ? "{\"valid\":" + jbool(lru->validate()) + "}" : string("null"));
+        out << "]";
+        out << ",\"lru\":" << (lru ? "{\"valid\":" + jbool(lru->validate()) + "}" : string("null"));
 
-        o << ",\"lfu\":";
+        out << ",\"lfu\":";
         if (lfu)
         {
-            o << "{\"valid\":" << jbool(lfu->validate())
-              << ",\"minFrequency\":" << jnum(lfu->minFrequency())
-              << ",\"buckets\":[";
-
-            LFUBucketJsonContext context(&o);
-
+            out << "{\"valid\":" << jbool(lfu->validate())
+                << ",\"minFrequency\":" << jnum(lfu->minFrequency())
+                << ",\"buckets\":[";
+            LFUBucketJsonContext context(&out);
             lfu->inspectBuckets(writeLFUBucketEntry, &context);
-
             if (!context.firstBucket)
-                o << "}";
-
-            o << "]}";
+                out << "}";
+            out << "]}";
         }
         else
-        {
-            o << "null";
-        }
+            out << "null";
 
-        const ExpiryHeap &h = expiry_.heap();
-        o << ",\"heap\":{\"valid\":" << jbool(expiry_.validate()) << ",\"size\":" << jnum(h.size()) << ",\"nodes\":[";
-        for (size_t i = 0; i < h.size(); ++i)
-            o << (i ? "," : "") << "{\"index\":" << i << ",\"key\":" << jstr(h.at(i).key) << ",\"expiry\":" << jnum(h.at(i).expiry) << "}";
-        o << "]}}";
-        return o.str();
+        const ExpiryHeap &heap = expiry_.heap();
+        out << ",\"heap\":{\"valid\":" << jbool(expiry_.validate())
+            << ",\"size\":" << jnum(heap.size()) << ",\"nodes\":[";
+        for (size_t i = 0; i < heap.size(); ++i)
+            out << (i ? "," : "") << "{\"index\":" << jnum(i)
+                << ",\"key\":" << jstr(heap.at(i).key)
+                << ",\"expiry\":" << jnum(heap.at(i).expiry) << "}";
+        out << "]}}";
+        return out.str();
     }
 
-    template <typename C>
-    static void runReplay(size_t cap, const vector<string> &keys, ostringstream &o)
+    template <typename CacheType>
+    static void runReplay(size_t capacity, const StringArray &keys, ostringstream &out)
     {
-        C cache(cap);
-        string v, ev;
+        CacheType cache(capacity);
+        string value, evicted;
         uint64_t hits = 0, evictions = 0;
         string trace;
         for (size_t i = 0; i < keys.size(); ++i)
         {
-            if (cache.get(keys[i], v))
+            if (cache.get(keys.at(i), value))
             {
                 ++hits;
                 if (trace.size() < 400)
@@ -493,41 +587,47 @@ private:
             }
             else
             {
-                ev.clear();
-                cache.put(keys[i], "v", &ev);
-                if (!ev.empty())
+                evicted.clear();
+                cache.put(keys.at(i), "v", &evicted);
+                if (!evicted.empty())
                     ++evictions;
                 if (trace.size() < 400)
                     trace += 'M';
             }
         }
-        o << "{\"hits\":" << jnum(hits) << ",\"misses\":" << jnum(keys.size() - hits) << ",\"hitRate\":" << jdbl(keys.empty() ? 0.0 : (double)hits / keys.size())
-          << ",\"evictions\":" << jnum(evictions) << ",\"finalSize\":" << jnum(cache.size()) << ",\"trace\":" << jstr(trace) << "}";
+        out << "{\"hits\":" << jnum(hits)
+            << ",\"misses\":" << jnum(keys.size() - hits)
+            << ",\"hitRate\":" << jdbl(keys.empty() ? 0.0 : static_cast<double>(hits) / keys.size())
+            << ",\"evictions\":" << jnum(evictions)
+            << ",\"finalSize\":" << jnum(cache.size())
+            << ",\"trace\":" << jstr(trace) << "}";
     }
 
     string replay(const string &args)
     {
-        istringstream in(args);
-        size_t cap = 0;
-        string tok;
-        vector<string> keys;
-        if (!(in >> cap) || cap == 0 || cap > 100000)
+        istringstream input(args);
+        size_t capacity = 0;
+        string token;
+        StringArray keys;
+        if (!(input >> capacity) || capacity == 0 || capacity > 100000)
             return "{\"event\":{\"op\":\"REPLAY\",\"ok\":false,\"result\":\"ERROR\",\"error\":\"BadReplayCapacity\"},\"state\":" + state() + "}";
-        while (in >> tok)
+        while (input >> token)
         {
-            keys.push_back(tok);
-            if (keys.size() > 50000)
+            keys.append(token);
+            if (keys.size() >= 50000)
                 break;
         }
         if (keys.empty())
             return "{\"event\":{\"op\":\"REPLAY\",\"ok\":false,\"result\":\"ERROR\",\"error\":\"EmptyReplay\"},\"state\":" + state() + "}";
-        ostringstream o;
-        o << "{\"event\":{\"op\":\"REPLAY\",\"ok\":true,\"result\":\"REPLAY\",\"error\":null},\"replay\":{\"capacity\":" << jnum(cap) << ",\"operations\":" << jnum(keys.size()) << ",\"lru\":";
-        runReplay<LRUCache>(cap, keys, o);
-        o << ",\"lfu\":";
-        runReplay<LFUCache>(cap, keys, o);
-        o << "},\"state\":" << state() << "}";
-        return o.str();
+
+        ostringstream out;
+        out << "{\"event\":{\"op\":\"REPLAY\",\"ok\":true,\"result\":\"REPLAY\",\"error\":null},\"replay\":{\"capacity\":"
+            << jnum(capacity) << ",\"operations\":" << jnum(keys.size()) << ",\"lru\":";
+        runReplay<LRUCache>(capacity, keys, out);
+        out << ",\"lfu\":";
+        runReplay<LFUCache>(capacity, keys, out);
+        out << "},\"state\":" << state() << "}";
+        return out.str();
     }
 };
 
@@ -544,6 +644,7 @@ int main(int argc, char **argv)
         cout << "{\"fatal\":\"CapacityOutOfRange\"}" << endl;
         return 1;
     }
+
     storage::BackingStore store;
     storage::Status opened = store.open(options.dbPath.c_str());
     if (opened != storage::Status::Ok && opened != storage::Status::Recovered)
@@ -551,20 +652,21 @@ int main(int argc, char **argv)
         cout << "{\"fatal\":" << jstr(storage::statusName(opened)) << "}" << endl;
         return 1;
     }
+
     SystemClock systemClock;
     FakeClock fakeClock(1000);
-    Clock *clock = options.fakeClock ? (Clock *)&fakeClock : (Clock *)&systemClock;
+    Clock *clock = options.fakeClock ? static_cast<Clock *>(&fakeClock) : static_cast<Clock *>(&systemClock);
     FakeClock *fake = options.fakeClock ? &fakeClock : 0;
     Bridge bridge(options, store, opened, *clock, fake);
 
     cout << "{\"ready\":true}" << endl;
-    string line, out;
+    string line, output;
     while (getline(cin, line))
     {
-        out.clear();
-        bool keepGoing = bridge.handle(line, out);
-        if (!out.empty())
-            cout << out << endl;
+        output.clear();
+        bool keepGoing = bridge.handle(line, output);
+        if (!output.empty())
+            cout << output << endl;
         if (!keepGoing)
             break;
     }
