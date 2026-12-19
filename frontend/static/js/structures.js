@@ -4,8 +4,8 @@ export function mount(root) {
   const lruBox = h('div', null), heapBox = h('div', null), expBox = h('div', null);
   root.append(
     h('div', { class: 'pagehead' }, h('h1', null, 'Data structures'), h('div', { class: 'chips', id: 'st-chips' })),
-    h('p', { class: 'lede' }, 'Each diagram is drawn from the engine’s live internal state (read through accessors on the real LRUCache list and ExpiryHeap array) after the last operation. The outlined entry is the key your last command touched.'),
-    h('section', null, h('h2', null, 'Recency order'), lruBox),
+    h('p', { class: 'lede' }, 'Each diagram is drawn from the engine’s live internal state: the actual LRU linked list, LFU frequency buckets, and expiration heap. The highlighted entry is the key your last command touched.'),
+    h('section', null, h('h2', null, 'Replacement-policy structure'), lruBox),
     h('section', null, h('h2', null, 'Indexed min-heap of expirations'), heapBox),
     h('section', null, h('h2', null, 'Expiration order'), expBox));
 
@@ -16,26 +16,185 @@ export function mount(root) {
       h('span', { class: 'chip' }, s.policy === 'lru' ? 'list ' : 'LFU ', h('b', { class: s.lru && !s.lru.valid || s.lfu && !s.lfu.valid ? 'valid bad' : '' }, (s.lru || s.lfu).valid ? 'consistent' : 'INCONSISTENT')),
       h('span', { class: 'chip' }, 'heap ', h('b', null, s.heap.valid ? 'valid' : 'INVALID')));
 
-    // ---- LRU list ----
-    clear(lruBox);
-    if (s.policy !== 'lru') {
-      lruBox.append(h('div', { class: 'note' }, 'LFU is active, so there is no recency list. LFU keeps frequency buckets; the engine exposes each cached key’s frequency (below). Order inside a bucket is not exposed, so it is not drawn.'),
-        s.entries.length ? h('table', null, h('thead', null, h('tr', null, h('th', null, 'Key'), h('th', { class: 'num' }, 'Frequency'))), h('tbody', null,
-          [...s.entries].sort((a, b) => a.freq - b.freq || a.key.localeCompare(b.key)).map((e) => h('tr', { class: e.key === last ? 'touched' : '' }, h('td', { class: 'mono' }, e.key), h('td', { class: 'num' }, e.freq)))))
-          : h('div', { class: 'empty' }, 'Empty cache.'),
-        h('div', { class: 'legend' }, 'minimum frequency: ' + (s.lfu ? s.lfu.minFrequency : '—') + ' · eviction candidate is among the lowest-frequency keys'));
-    } else if (!s.entries.length) lruBox.append(h('div', { class: 'empty' }, 'The list is empty (head = tail = null).'));
-    else {
-      const n = s.entries.length, kids = [];
-      s.entries.forEach((e, i) => {
-        if (i) kids.push(h('div', { class: 'link', 'aria-hidden': 'true' }, '⇄'));
-        kids.push(h('div', { class: 'node' + (i === 0 ? ' mru' : '') + (i === n - 1 ? ' lru' : '') + (e.key === last ? ' touched' : '') },
-          (i === 0 || i === n - 1) ? h('span', { class: 'flag' }, i === 0 && n === 1 ? 'head · tail' : i === 0 ? 'head · MRU' : 'tail · LRU') : null,
-          h('div', { class: 'k', title: e.key }, e.key), h('div', { class: 'v', title: e.value }, e.value)));
+    
+  // ---- LRU list / LFU frequency buckets ----
+  clear(lruBox);
+
+  if (s.policy === 'lfu') {
+    const buckets = s.lfu ? s.lfu.buckets : [];
+    const minFrequency = s.lfu ? s.lfu.minFrequency : 0;
+
+    // The first bucket at the minimum frequency contains
+    // the next eviction candidate at its LRU (tail) position.
+    const minBucket = buckets.find(
+      (bucket) => bucket.frequency === minFrequency
+    );
+
+    const evictionCandidate =
+      minBucket && minBucket.keys.length
+        ? minBucket.keys[minBucket.keys.length - 1]
+        : null;
+
+    if (!buckets.length) {
+      lruBox.append(
+        h('div', { class: 'empty' }, 'The LFU cache is empty.')
+      );
+    } else {
+      const bucketElements = buckets.map((bucket) => {
+        const keys = bucket.keys;
+
+        const keyElements = keys.map((key, index) => {
+          const isMRU = index === 0;
+          const isLRU = index === keys.length - 1;
+          const isVictim = key === evictionCandidate;
+
+          let role = '';
+
+          if (isMRU && isLRU) {
+            role = 'MRU · LRU';
+          } else if (isMRU) {
+            role = 'MRU';
+          } else if (isLRU) {
+            role = 'LRU';
+          }
+
+          return h(
+            'div',
+            {
+              class:
+                'lfu-key' +
+                (isMRU ? ' mru' : '') +
+                (isLRU ? ' lru' : '') +
+                (isVictim ? ' evict' : '') +
+                (key === last ? ' touched' : ''),
+              title: key
+            },
+            h('span', { class: 'lfu-key-name' }, key),
+            role
+              ? h('span', { class: 'lfu-key-role' }, role)
+              : null,
+            isVictim
+              ? h('span', { class: 'lfu-evict-tag' }, 'NEXT EVICTION')
+              : null
+          );
+        });
+
+        return h(
+          'div',
+          { class: 'lfu-bucket' },
+          h(
+            'div',
+            { class: 'lfu-bucket-heading' },
+            h(
+              'strong',
+              null,
+              'Frequency ' + bucket.frequency
+            ),
+            bucket.frequency === minFrequency
+              ? h('span', { class: 'lfu-min-tag' }, 'MIN FREQUENCY')
+              : null
+          ),
+          h(
+            'div',
+            { class: 'lfu-bucket-keys' },
+            keyElements
+          )
+        );
       });
-      lruBox.append(h('div', { class: 'chain' }, kids),
-        h('div', { class: 'legend' }, 'GET and SET move a key to the head. When the cache is full, the tail is evicted — next victim: ', h('b', { class: 'mono' }, s.entries[n - 1].key), '.'));
+
+      lruBox.append(
+        h('div', { class: 'lfu-buckets' }, bucketElements),
+        h(
+          'div',
+          { class: 'legend' },
+          'Buckets are displayed in the exact order supplied by ' +
+            'LFUCache::inspectBuckets(). Keys are displayed from MRU ' +
+            'to LRU within each bucket.'
+        ),
+        h(
+          'div',
+          { class: 'lfu-summary' },
+          h(
+            'span',
+            null,
+            'Minimum frequency: ',
+            h('b', null, String(minFrequency))
+          ),
+          h(
+            'span',
+            null,
+            'Next eviction candidate: ',
+            h(
+              'b',
+              { class: 'mono' },
+              evictionCandidate === null
+                ? 'None'
+                : evictionCandidate
+            )
+          )
+        )
+      );
     }
+  } else if (!s.entries.length) {
+    lruBox.append(
+      h('div', { class: 'empty' },
+        'The list is empty (head = tail = null).'
+      )
+    );
+  } else {
+    const n = s.entries.length;
+    const kids = [];
+
+    s.entries.forEach((e, i) => {
+      if (i) {
+        kids.push(
+          h('div', {
+            class: 'link',
+            'aria-hidden': 'true'
+          }, '⇄')
+        );
+      }
+
+      kids.push(
+        h(
+          'div',
+          {
+            class:
+              'node' +
+              (i === 0 ? ' mru' : '') +
+              (i === n - 1 ? ' lru' : '') +
+              (e.key === last ? ' touched' : '')
+          },
+          (i === 0 || i === n - 1)
+            ? h(
+                'span',
+                { class: 'flag' },
+                i === 0 && n === 1
+                  ? 'head · tail'
+                  : i === 0
+                    ? 'head · MRU'
+                    : 'tail · LRU'
+              )
+            : null,
+          h('div', { class: 'k', title: e.key }, e.key),
+          h('div', { class: 'v', title: e.value }, e.value)
+        )
+      );
+    });
+
+    lruBox.append(
+      h('div', { class: 'chain' }, kids),
+      h(
+        'div',
+        { class: 'legend' },
+        'GET and SET move a key to the head. When the cache is full, ' +
+          'the tail is evicted — next victim: ',
+        h('b', { class: 'mono' }, s.entries[n - 1].key),
+        '.'
+      )
+    );
+  }
+
 
     // ---- heap ----
     clear(heapBox);

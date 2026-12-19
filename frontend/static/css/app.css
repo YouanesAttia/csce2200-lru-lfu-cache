@@ -120,6 +120,100 @@ svg text { font-family: var(--mono); }
 .cell i { display: block; font-style: normal; color: var(--ink-3); font-size: 10px; }
 .hl { background: rgba(155,185,154,.16); border-color: var(--sage) !important; }
 .valid { font: 12px var(--mono); }
+
+/* LFU frequency bucket visualization */
+.lfu-buckets {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.lfu-bucket {
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--bg-2);
+  padding: 12px;
+}
+
+.lfu-bucket-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 12px;
+  font: 12px var(--mono);
+}
+
+.lfu-min-tag {
+  color: var(--sage);
+  font-size: 10px;
+  letter-spacing: .06em;
+}
+
+.lfu-bucket-keys {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.lfu-key {
+  position: relative;
+  min-width: 100px;
+  padding: 10px;
+  border: 1px solid var(--line-2);
+  border-radius: var(--r);
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.lfu-key.mru {
+  border-color: var(--sage);
+}
+
+.lfu-key.lru {
+  border-color: var(--sand);
+}
+
+.lfu-key.evict {
+  border-color: var(--brick);
+  background: rgba(196, 105, 92, .10);
+}
+
+.lfu-key.touched {
+  outline: 2px solid var(--sage);
+  outline-offset: 2px;
+}
+
+.lfu-key-name {
+  font: 500 13px var(--mono);
+  overflow-wrap: anywhere;
+}
+
+.lfu-key-role {
+  font: 10px var(--mono);
+  color: var(--ink-3);
+}
+
+.lfu-evict-tag {
+  font: 9px var(--mono);
+  color: var(--brick);
+  letter-spacing: .04em;
+}
+
+.lfu-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 24px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  font: 12px var(--mono);
+}
+
 .valid.ok { color: var(--sage); } .valid.bad { color: var(--brick); }
 
 /* bars */

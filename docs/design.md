@@ -44,8 +44,10 @@ The cache policy stores in-memory values. The backing store persists encoded val
 2. Encode the value and expiry metadata.
 3. Write the encoded record to the backing store. If this fails, return the storage error without updating the cache or expiry index.
 4. Insert the plain value into the selected cache policy.
-5. If the cache reports an evicted key, cancel that key's expiry entry.
-6. Schedule the new expiry, or cancel an old expiry if the key has no TTL.
+5. If the cache evicts another key, the evicted key is removed from the in-memory cache only. Its persistent backing-store record and scheduled expiration remain intact.
+6. Schedule or update the new key's expiry, or cancel an old expiry if the key has no TTL.
+
+Cache eviction and TTL expiration are independent. Evicting a key does not remove its persistent record or cancel its expiration schedule.
 
 ### Get
 
@@ -53,13 +55,21 @@ The cache policy stores in-memory values. The backing store persists encoded val
 2. If the key is in the in-memory cache, check its expiry entry. If expired, remove it from the cache, expiry index, and store, then return `NotFound`. Otherwise return the cached value and count a hit.
 3. On a cache miss, read the encoded value from the backing store.
 4. Decode the record. Corrupt encoding returns `ErrCorrupt`; an expired record is removed and returns `NotFound`.
-5. Admit a valid value to the cache. If admission evicts another key, cancel that key's expiry entry.
-6. Restore the record's expiry in the expiration manager, or cancel any stale expiry for a non-expiring record.
+5. Admit a valid value to the cache. If admission evicts another key, only its in-memory cache entry is removed. Its backing-store record and scheduled expiration remain intact.
+6. Restore or update the record's original absolute expiry in the expiration manager, or cancel any stale expiry for a non-expiring record.
 7. Return the value. A successful backing-store read is counted as a cache miss.
+
+A key evicted from memory can therefore be loaded back into the cache on a subsequent GET, provided its persistent record has not expired.
 
 ### Delete and expiration
 
-`del` removes the key from the store, cache, and expiry manager. `sweep()` asks the expiration manager to remove every deadline less than or equal to `now`; for each removed deadline it calls `CacheManager::onExpired`, which removes the key from the cache and backing store.
+`del` removes the key from the backing store, cache, and expiry manager.
+
+`sweep()` asks the expiration manager to remove every deadline less than or equal to `now`; for each removed deadline it calls `CacheManager::onExpired`, which removes the key from the cache and backing store.
+
+Expiration is independent of cache residency. A key can be evicted from the in-memory cache while remaining in the backing store and expiration heap. Its scheduled expiration is still enforced even when it is not cached.
+
+Switching cache policies replaces the in-memory cache with a new empty cache of the same capacity. The backing store and expiration manager are preserved, including all scheduled TTL deadlines. A subsequent GET can reload a valid persistent record into the newly selected cache policy.
 
 ## 4. Algorithms and data structures
 
@@ -110,8 +120,9 @@ The backing store appends records and keeps an in-memory hash index pointing to 
 3. For the LFU policy, buckets are frequency-ordered and each entry belongs to the bucket matching its frequency.
 4. For `ExpiryHeap`, every key in the heap has exactly one index entry, every index points back to the matching key, and each parent expiry is no greater than either child expiry.
 5. A key without a TTL has no scheduled expiry entry.
-6. When an expiry is processed, the key is removed from the cache and backing store.
-7. A failed backing-store write does not publish the new value into the in-memory cache or expiry index.
+6. Cache eviction removes only the in-memory cache entry. TTL expiration removes the key from the cache and backing store, independently of whether the key is currently cached.
+7. Switching policies replaces the in-memory cache but preserves the backing store and expiration schedule.
+8. A failed backing-store write does not publish the new value into the in-memory cache or expiry index.
 
 The heap's public `validate()` method checks its two structural invariants and is exercised by the committed tests after heap and expiration-manager operations.
 
